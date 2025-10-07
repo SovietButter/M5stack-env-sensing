@@ -1,0 +1,433 @@
+#include <M5Unified.h>
+#include <Wire.h>
+#include <MODULE_4_20MA.h>
+#include "M5UnitENV.h"  // ENV-III library
+#include <WiFi.h>
+#include <WiFiMulti.h>
+#include <HTTPClient.h>
+
+String data = "ID027 - 01.10.2025"; // programmi versiooni number
+
+// ------------------- INFLUX INFO -------------------
+const char* ssid      = ""; // IoT
+const char* password  = ""; // 647iOt894
+const char* host      = ""; // inflax automaatikute läpparis, 10.20.22.6
+String url = "";
+String tokeninflux = "";
+const int httpPort = 8086;
+WiFiClient client;
+
+// ------------------- PUUTETUNDLIK EKRAAN -------------------
+m5::touch_detail_t touchDetail;
+bool screenSleeping = false;
+unsigned long lastTouchTime = 0;
+const unsigned long SCREEN_SLEEP_MS = 30000; // 30 sekundit
+
+// ------------------- SENSORID -------------------
+SHT3X sht3x;   // Temp + niiskus
+QMP6988 qmp;   // Rõhk
+MODULE_4_20MA meter; // 4-20mA andur
+
+// ------------------- AJAD -------------------
+unsigned long lastOneSecond = 0;
+unsigned long lastFiveMin = 0;
+const unsigned long ONE_SECOND = 1000;
+const unsigned long FIVE_MIN_WINDOW = 1UL * 60UL * 1000UL; // 1 minutes
+
+// ------------------- KOGUMINE AVALIKEKS KESKMISTEKS -------------------
+float temp_sum = 0, hum_sum = 0, pres_sum = 0, current_sum = 0;
+float pm1_sum = 0, pm25_sum = 0, pm10_sum = 0;
+unsigned long readingCount = 0;
+
+// 5 minuti kogumised eraldi
+float temp_sum_5 = 0, hum_sum_5 = 0, pres_sum_5 = 0, current_sum_5 = 0;
+float pm1_sum_5 = 0, pm25_sum_5 = 0, pm10_sum_5 = 0;
+unsigned long readingCount_5 = 0;
+
+// --- FIX: make 2-min averages global ---
+float avg_temp_5 = 0, avg_hum_5 = 0, avg_pres_5 = 0, avg_current_5 = 0;
+float avg_pm1_5 = 0, avg_pm25_5 = 0, avg_pm10_5 = 0;
+
+// ------------------- MIN / MAX -------------------
+float temp_min = 1000, temp_max = -1000;
+float hum_min = 1000, hum_max = -1000;
+float pres_min = 100000, pres_max = 0;
+float current_min = 1000, current_max = 0;
+float pm1_min = 10000, pm1_max = -10000;
+float pm25_min = 10000, pm25_max = -10000;
+float pm10_min = 10000, pm10_max = -10000;
+
+// ------------------- VIIMASED KUVA VÄÄRTUSED -------------------
+float last_temp = -999, last_hum = -999, last_pres = -999;
+float last_current = -999, last_pm1 = -999, last_pm25 = -999, last_pm10 = -999;
+
+// ------------------- PMSA003 UART -------------------
+#define UART_RX 18
+#define UART_TX 17
+#define DATA_LEN 32
+uint8_t Air_val[DATA_LEN];
+int bufferIndex = 0;
+// --- FIX: initialize array ---
+int16_t p_val[16] = {0};
+
+// ------------------- TIME LONG -------------------
+float last_send_time_h;
+uint64_t last_send_time;
+uint64_t currentMillis(){
+    uint64_t currentmillis = 0;
+    currentmillis = (esp_timer_get_time() / 1000);
+    return currentmillis;
+} 
+
+// ------------------- SEND DATA TO INFLUX -------------------
+bool SendDataToInflux(
+  float avg_pm1_5,   float avg_pm25_5,  
+  float avg_pm10_5,  float avg_temp_5,
+  float avg_hum_5,   float avg_pres_5, 
+  float avg_current_5,
+  float pm1_min,     float pm1_max,
+  float pm25_min,    float pm25_max,
+  float pm10_min,    float pm10_max,
+  float temp_min,    float temp_max,
+  float hum_min,     float hum_max,
+  float pres_min,    float pres_max,
+  float current_min, float current_max,
+  uint32_t uptime
+) {        
+        String PostData = "";
+        PostData = PostData + "Seadmed,seade=ESP32_Vorm_komp_rum,ID=ID027 ";
+
+        PostData += "pm1_avg_5="      + String(avg_pm1_5,   1);
+        PostData += ",pm25_avg_5="    + String(avg_pm25_5,  1);
+        PostData += ",pm10_avg_5="    + String(avg_pm10_5,  1);
+        PostData += ",temp_avg_5="    + String(avg_temp_5,  2);
+        PostData += ",hum_avg_5="     + String(avg_hum_5,   2);
+        PostData += ",pres_avg_5="    + String(avg_pres_5,  2);
+        PostData += ",current_avg_5=" + String(avg_current_5, 2);
+
+        PostData += ",pm1_min="       + String(pm1_min,   1);
+        PostData += ",pm1_max="       + String(pm1_max,   1);
+        PostData += ",pm25_min="      + String(pm25_min,  1);
+        PostData += ",pm25_max="      + String(pm25_max,  1);
+        PostData += ",pm10_min="      + String(pm10_min,  1);
+        PostData += ",pm10_max="      + String(pm10_max,  1);
+        PostData += ",temp_min="      + String(temp_min,  2);
+        PostData += ",temp_max="      + String(temp_max,  2);
+        PostData += ",hum_min="       + String(hum_min,   2);
+        PostData += ",hum_max="       + String(hum_max,   2);
+        PostData += ",pres_min="      + String(pres_min,  2);
+        PostData += ",pres_max="      + String(pres_max,  2);
+        PostData += ",current_min="   + String(current_min, 2);
+        PostData += ",current_max="   + String(current_max, 2);
+
+        if (!client.connect(host, httpPort)) { 
+          Serial.println("connection failed");
+          return false;
+        }
+        Serial.println(PostData);
+        client.print(String("POST ") + url + " HTTP/1.1\r\n" +
+                     "Host: " + host + "\r\n" +
+                     "User-Agent: Arduino/1.0\r\n" +    
+                     "Authorization: Token " + tokeninflux + "\r\n" + 
+                     "Accept: application/json\r\n" +
+                     "Connection: close\r\n" +
+                     "Content-Length: " + PostData.length() + "\r\n" +
+                     "\r\n" +
+                     PostData
+                     );
+
+        unsigned long timeout = millis();
+        while (client.available() == 0) {
+            if (millis() - timeout > 5500) {
+                Serial.println(">>> Client Timeout !");
+                client.stop();
+                return false;
+            }
+        }
+
+        while(client.available()) {
+            String line = client.readStringUntil('\n');
+            int result = line.indexOf("204");
+
+            Serial.println(line);
+            client.flush();
+            if (result > 1){
+              return true;
+            }else{
+              return false;
+            }
+        } 
+}
+
+// ------------------- SETUP -------------------
+void setup() {
+  auto cfg = M5.config();
+  cfg.serial_baudrate = 115200;
+  M5.begin(cfg);
+
+  Wire.begin(M5.getPin(m5::pin_name_t::port_a_sda),
+             M5.getPin(m5::pin_name_t::port_a_scl), 400000U);
+
+  M5.Lcd.setRotation(1);
+  M5.Lcd.fillScreen(TFT_BLACK);
+  M5.Lcd.setTextColor(TFT_WHITE);
+  M5.Lcd.setTextSize(2);
+
+  Serial2.begin(9600, SERIAL_8N1, UART_RX, UART_TX);
+
+  //---------------------
+  //     Wifi
+  //---------------------
+  M5.Lcd.setTextSize(2);
+  M5.Lcd.setCursor(0,0);
+  M5.Lcd.print("MAC: ");
+  M5.Lcd.println(WiFi.macAddress());
+
+  WiFi.begin(ssid, password);
+  unsigned int wifi_connection_loops = 0;
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    wifi_connection_loops++;
+
+    M5.Lcd.setCursor(290, 0);
+    M5.Lcd.fillRect(290, 0, 30, 20, TFT_BLACK); 
+    M5.Lcd.print(wifi_connection_loops);
+
+    if (wifi_connection_loops > 30){
+      M5.Lcd.setCursor(0, 40);
+      M5.Lcd.print("Connection failed !!! Restarting.");
+      delay(2000);
+      M5.Lcd.clear();
+      delay(2000);
+      break;
+    }
+  }
+
+  // 4-20mA moodul
+  while (!meter.begin(&Wire, MODULE_4_20MA_ADDR, 2, 1, 100000UL)) {
+    Serial.println("4-20mA moodul puudub. Üritan uuesti...");
+    delay(1000);
+  }
+
+  // ENV-III
+  if (!qmp.begin(&Wire, QMP6988_SLAVE_ADDRESS_L,
+                 M5.getPin(m5::pin_name_t::port_a_sda),
+                 M5.getPin(m5::pin_name_t::port_a_scl), 400000U)) {
+    Serial.println("QMP6988 ei leitud!");
+  }
+  if (!sht3x.begin(&Wire, SHT3X_I2C_ADDR,
+                   M5.getPin(m5::pin_name_t::port_a_sda),
+                   M5.getPin(m5::pin_name_t::port_a_scl), 400000U)) {
+    Serial.println("SHT3X ei leitud!");
+  }
+
+  lastOneSecond = millis();
+  lastFiveMin = millis();
+}
+
+// ------------------- LOOP -------------------
+float uptime = 0;
+
+void loop() {
+  M5.update();
+
+  // ------------------- EKRAANI UNI -------------------
+  touchDetail = M5.Touch.getDetail();
+  if (touchDetail.isPressed()) {
+    lastTouchTime = millis();
+    if (screenSleeping) {
+      screenSleeping = false;
+      M5.Lcd.wakeup();
+    }
+  } else if (!screenSleeping && millis() - lastTouchTime > SCREEN_SLEEP_MS) {
+    screenSleeping = true;
+    M5.Lcd.sleep();
+  }
+
+  // ------------------- LOEME SENSORID NII KIIRESTI KUI SAAB -------------------
+  float temp = NAN, hum = NAN, pres = NAN, current_mA = NAN;
+  if (sht3x.update()) { temp = sht3x.cTemp; hum = sht3x.humidity; }
+  if (qmp.update()) { pres = qmp.pressure * 0.01f; }
+  current_mA = meter.getCurrentValue(0) / 100.0;
+
+  // PMSA003
+  while (Serial2.available()) {
+    uint8_t b = Serial2.read();
+    if (bufferIndex == 0 && b != 0x42) continue;
+    if (bufferIndex == 1 && b != 0x4D) { bufferIndex = 0; continue; }
+    Air_val[bufferIndex++] = b;
+    if (bufferIndex == DATA_LEN) {
+      uint16_t sum = 0;
+      for (int i = 0; i < DATA_LEN - 2; i++) sum += Air_val[i];
+      uint16_t cs = (Air_val[30] << 8) | Air_val[31];
+      if (sum == cs) {
+        for (int i = 0, j = 0; i < DATA_LEN; i += 2, j++) {
+          p_val[j] = (Air_val[i] << 8) | Air_val[i + 1];
+        }
+      }
+      bufferIndex = 0;
+    }
+  }
+
+  float pm1 = p_val[2];
+  float pm25 = p_val[3];
+  float pm10 = p_val[4];
+
+  // ------------------- SUMMEERIMINE -------------------
+  temp_sum += temp; hum_sum += hum; pres_sum += pres; current_sum += current_mA;
+  pm1_sum += pm1; pm25_sum += pm25; pm10_sum += pm10;
+  readingCount++;
+
+  temp_sum_5 += temp; hum_sum_5 += hum; pres_sum_5 += pres; current_sum_5 += current_mA;
+  pm1_sum_5 += pm1; pm25_sum_5 += pm25; pm10_sum_5 += pm10;
+  readingCount_5++;
+
+  // ------------------- MIN/MAX uuendamine (FIXED) -------------------
+  if (!isnan(temp) && temp > -40 && temp < 85) {
+      temp_min = min(temp_min, temp);
+      temp_max = max(temp_max, temp);
+  }
+  if (!isnan(hum) && hum >= 0 && hum <= 100) {
+      hum_min = min(hum_min, hum);
+      hum_max = max(hum_max, hum);
+  }
+  if (!isnan(pres) && pres >= 300 && pres <= 1100) {
+      pres_min = min(pres_min, pres);
+      pres_max = max(pres_max, pres);
+  }
+  if (!isnan(current_mA) && current_mA > 0 && current_mA < 25) {
+      current_min = min(current_min, current_mA);
+      current_max = max(current_max, current_mA);
+  }
+  if (!isnan(pm1) && pm1 >= 0 && pm1 < 1000) {
+      pm1_min = min(pm1_min, pm1);
+      pm1_max = max(pm1_max, pm1);
+  }
+  if (!isnan(pm25) && pm25 >= 0 && pm25 < 1000) {
+      pm25_min = min(pm25_min, pm25);
+      pm25_max = max(pm25_max, pm25);
+  }
+  if (!isnan(pm10) && pm10 >= 0 && pm10 < 1000) {
+      pm10_min = min(pm10_min, pm10);
+      pm10_max = max(pm10_max, pm10);
+  }
+
+  // ------------------- IGA SEKUND EKRAAN -------------------
+  if (millis() - lastOneSecond >= ONE_SECOND) {
+    if (!screenSleeping && readingCount > 0) {
+      float avg_temp = temp_sum / readingCount;
+      float avg_hum = hum_sum / readingCount;
+      float avg_pres = pres_sum / readingCount;
+      float avg_current = current_sum / readingCount;
+      float avg_pm1 = pm1_sum / readingCount;
+      float avg_pm25 = pm25_sum / readingCount;
+      float avg_pm10 = pm10_sum / readingCount;
+
+      int y = 50, lh = 20;
+
+      if (fabs(avg_pm1 - last_pm1) > 0.1) { M5.Lcd.fillRect(10, y, 300, lh, TFT_BLACK); M5.Lcd.setCursor(10, y); M5.Lcd.printf("PM1.0: %.1f", avg_pm1); last_pm1 = avg_pm1; }
+      y += lh;
+      if (fabs(avg_pm25 - last_pm25) > 0.1) { M5.Lcd.fillRect(10, y, 300, lh, TFT_BLACK); M5.Lcd.setCursor(10, y); M5.Lcd.printf("PM2.5: %.1f", avg_pm25); last_pm25 = avg_pm25; }
+      y += lh;
+      if (fabs(avg_pm10 - last_pm10) > 0.1) { M5.Lcd.fillRect(10, y, 300, lh, TFT_BLACK); M5.Lcd.setCursor(10, y); M5.Lcd.printf("PM10: %.1f", avg_pm10); last_pm10 = avg_pm10; }
+      y += lh;
+      if (fabs(avg_temp - last_temp) > 0.1) { M5.Lcd.fillRect(10, y, 300, lh, TFT_BLACK); M5.Lcd.setCursor(10, y); M5.Lcd.printf("Temp: %.2f C", avg_temp); last_temp = avg_temp; }
+      y += lh;
+      if (fabs(avg_hum - last_hum) > 0.1) { M5.Lcd.fillRect(10, y, 300, lh, TFT_BLACK); M5.Lcd.setCursor(10, y); M5.Lcd.printf("Hum: %.2f %%", avg_hum); last_hum = avg_hum; }
+      y += lh;
+      if (fabs(avg_pres - last_pres) > 0.1) { M5.Lcd.fillRect(10, y, 300, lh, TFT_BLACK); M5.Lcd.setCursor(10, y); M5.Lcd.printf("Pres: %.2f hPa", avg_pres); last_pres = avg_pres; }
+      y += lh;
+      if (fabs(avg_current - last_current) > 0.1) { M5.Lcd.fillRect(10, y, 300, lh, TFT_BLACK); M5.Lcd.setCursor(10, y); M5.Lcd.printf("4-20mA: %.2f mA", avg_current); last_current = avg_current; }
+    }
+
+    temp_sum = hum_sum = pres_sum = current_sum = 0;
+    pm1_sum = pm25_sum = pm10_sum = 0;
+    readingCount = 0;
+
+    lastOneSecond = millis();
+  }
+
+  // ------------------- IGA 5 MINUTIT SERIAL PRINT -------------------
+  if (millis() - lastFiveMin >= FIVE_MIN_WINDOW && readingCount_5 > 0) {
+    avg_temp_5 = temp_sum_5 / readingCount_5;
+    avg_hum_5 = hum_sum_5 / readingCount_5;
+    avg_pres_5 = pres_sum_5 / readingCount_5;
+    avg_current_5 = current_sum_5 / readingCount_5;
+    avg_pm1_5 = pm1_sum_5 / readingCount_5;
+    avg_pm25_5 = pm25_sum_5 / readingCount_5;
+    avg_pm10_5 = pm10_sum_5 / readingCount_5;
+
+    Serial.println("------ Keskmised (5 min) ------");
+    Serial.printf("PM1.0 keskmine: %.1f\n", avg_pm1_5);
+    Serial.printf("PM2.5 keskmine: %.1f\n", avg_pm25_5);
+    Serial.printf("PM10 keskmine: %.1f\n", avg_pm10_5);
+    Serial.printf("Temp keskmine: %.2f C\n", avg_temp_5);
+    Serial.printf("Niiskus keskmine: %.2f %%\n", avg_hum_5);
+    Serial.printf("Rõhk keskmine: %.2f hPa\n", avg_pres_5);
+    Serial.printf("4-20mA keskmine: %.2f mA\n", avg_current_5);
+
+    Serial.println("------ Min / Max ------");
+    Serial.printf("PM1.0 min: %.1f max: %.1f\n", pm1_min, pm1_max);
+    Serial.printf("PM2.5 min: %.1f max: %.1f\n", pm25_min, pm25_max);
+    Serial.printf("PM10 min: %.1f max: %.1f\n", pm10_min, pm10_max);
+    Serial.printf("Temp min: %.2f C max: %.2f C\n", temp_min, temp_max);
+    Serial.printf("Niiskus min: %.2f %% max: %.2f %%\n", hum_min, hum_max);
+    Serial.printf("Rõhk min: %.2f hPa max: %.2f hPa\n", pres_min, pres_max);
+    Serial.printf("4-20mA min: %.2f mA max: %.2f mA\n\n", current_min, current_max);
+
+    temp_sum_5 = hum_sum_5 = pres_sum_5 = current_sum_5 = 0;
+    pm1_sum_5 = pm25_sum_5 = pm10_sum_5 = 0;
+    readingCount_5 = 0;
+
+    temp_min = 1000; temp_max = -1000;
+    hum_min = 1000; hum_max = -1000;
+    pres_min = 100000; pres_max = 0;
+    current_min = 1000; current_max = 0;
+    pm1_min = 10000; pm1_max = -10000;
+    pm25_min = 10000; pm25_max = -10000;
+    pm10_min = 10000; pm10_max = -10000;
+
+    lastFiveMin = millis();
+  }
+
+  //---------------------
+  //     Wifi Send Data
+  //---------------------
+  if (WiFi.status() == WL_CONNECTED){
+     if ((currentMillis() - last_send_time) > 5000){
+        Serial.println(" Time... Send Data");
+        int wifiStrength = WiFi.RSSI();
+        uptime = millis() / 1000;
+        bool result = SendDataToInflux(avg_pm1_5,   avg_pm25_5,  
+                                       avg_pm10_5,  avg_temp_5,
+                                       avg_hum_5,   avg_pres_5, 
+                                       avg_current_5,
+                                       pm1_min,     pm1_max,
+                                       pm25_min,    pm25_max,
+                                       pm10_min,    pm10_max,
+                                       temp_min,    temp_max,
+                                       hum_min,     hum_max,
+                                       pres_min,    pres_max,
+                                       current_min, current_max,
+                                       uptime);
+        if (result) {
+          M5.Lcd.setTextSize(2);
+          M5.Lcd.setCursor(0,195);
+          last_send_time_h = (currentMillis()/1000.0)/3600.0;
+          last_send_time = currentMillis();
+          M5.Lcd.printf("Data Sent: (h) %.3f  %\t\n", last_send_time_h);
+          M5.Lcd.setCursor(0,18);
+          M5.Lcd.printf("   InfluxDB OK  ");
+          M5.Lcd.setCursor(196,0); 
+          M5.Lcd.printf("rssi: %d %\t\n", wifiStrength);  
+        } else {
+          M5.Lcd.setCursor(0,18);
+          M5.Lcd.printf("   No InfluxDB  ");
+          M5.Lcd.setCursor(0,195);
+          M5.Lcd.setTextSize(2);
+          M5.Lcd.printf("Send Failed(h):%.3f  %\t\n", last_send_time_h);
+        }
+     } 
+  }
+}
+
